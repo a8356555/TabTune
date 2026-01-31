@@ -1,5 +1,5 @@
 import math
-from typing import Literal
+from typing import Literal, Optional
 
 import numpy as np
 import torch
@@ -32,27 +32,26 @@ except ImportError:
     faiss = None  # Optional dependency
 
 
-
 class TabDPTClassifier(TabDPTEstimator, ClassifierMixin):
     def __init__(
         self,
         inf_batch_size: int = 512,
-        normalizer: Literal["standard", "minmax", "robust", "power", "quantile-uniform", "quantile-normal", "log1p"] | None
+        normalizer: Optional[Literal["standard", "minmax", "robust", "power", "quantile-uniform", "quantile-normal", "log1p"]] 
             = "standard",
         missing_indicators: bool = False,
         clip_sigma: float = 4.,
         feature_reduction: Literal["pca", "subsample"] = "pca",
         faiss_metric: Literal["l2", "ip"] = "l2",
-        device: str = None,
+        device: Optional[str] = None,
         use_flash: bool = True,
         compile: bool = True,
-        model_weight_path: str | None = None,
+        model_weight_path: Optional[str] = None,
         # Inference parameters (with GPU-friendly defaults)
         n_ensembles: int = 6,
         temperature: float = 0.8,
         context_size: int = 512,
         permute_classes: bool = True,
-        seed: int | None = None,
+        seed: Optional[int] = None,
     ):
         super().__init__(
             mode="cls",
@@ -110,8 +109,8 @@ class TabDPTClassifier(TabDPTEstimator, ClassifierMixin):
         temperature: float = 0.8,
         context_size: int = 2048,
         return_logits: bool = False,
-        seed: int | None = None,
-        class_perm: np.ndarray | None = None,
+        seed: Optional[int] = None,
+        class_perm: Optional[np.ndarray] = None,
     ):
         train_x, train_y, test_x = self._prepare_prediction(X, class_perm=class_perm, seed=seed)
 
@@ -179,11 +178,11 @@ class TabDPTClassifier(TabDPTEstimator, ClassifierMixin):
     def ensemble_predict_proba(
         self,
         X,
-        n_ensembles: int | None = None,
-        temperature: float | None = None,
-        context_size: int | None = None,
-        permute_classes: bool | None = None,
-        seed: int | None = None,
+        n_ensembles: Optional[int] = None,
+        temperature: Optional[float] = None,
+        context_size: Optional[int] = None,
+        permute_classes: Optional[bool] = None,
+        seed: Optional[int] = None,
     ):
         # Use instance defaults if not provided
         n_ensembles = n_ensembles if n_ensembles is not None else self.n_ensembles
@@ -222,11 +221,11 @@ class TabDPTClassifier(TabDPTEstimator, ClassifierMixin):
     def predict(
         self,
         X,
-        n_ensembles: int | None = None,
-        temperature: float | None = None,
-        context_size: int | None = None,
-        permute_classes: bool | None = None,
-        seed: int | None = None,
+        n_ensembles: Optional[int] = None,
+        temperature: Optional[float] = None,
+        context_size: Optional[int] = None,
+        permute_classes: Optional[bool] = None,
+        seed: Optional[int] = None,
     ):
         # Use instance defaults if not provided
         n_ensembles = n_ensembles if n_ensembles is not None else self.n_ensembles

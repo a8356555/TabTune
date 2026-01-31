@@ -1,5 +1,5 @@
 import json
-from typing import Literal
+from typing import Literal, Optional, List, Dict
 
 import numpy as np
 import torch
@@ -21,9 +21,16 @@ _HF_REPO_ID = "Layer6/TabDPT"
 CPU_INF_BATCH = 16
 
 
+import logging
+
+# ... imports ...
+
+logger = logging.getLogger(__name__)
+
 class TabDPTEstimator(BaseEstimator):
     @staticmethod
     def download_weights() -> str:
+        # ... (unchanged)
         path = hf_hub_download(
             repo_id=_HF_REPO_ID,
             filename=_MODEL_NAME,
@@ -34,17 +41,33 @@ class TabDPTEstimator(BaseEstimator):
         self,
         mode: Literal["cls", "reg"],
         inf_batch_size: int = 512,
-        normalizer: Literal["standard", "minmax", "robust", "power", "quantile-uniform", "quantile-normal", "log1p"] | None
+        normalizer: Optional[Literal["standard", "minmax", "robust", "power", "quantile-uniform", "quantile-normal", "log1p"]] 
             = "standard",
         missing_indicators: bool = False,
         clip_sigma: float = 4.,
         feature_reduction: Literal["pca", "subsample"] = "pca",
         faiss_metric: Literal["l2", "ip"] = "l2",
-        device: str = None,
+        faiss_index_factory: Optional[str] = None,
+        device: Optional[str] = None,
         use_flash: bool = True,
         compile: bool = True,
-        model_weight_path: str | None = None,
+        model_weight_path: Optional[str] = None,
     ):
+        """
+        Initializes the TabDPT Estimator
+        Args:
+            ...
+            faiss_index_factory: Optional string to specify FAISS index type (e.g. "IVF100,Flat")
+            ...
+        """
+        # ... (rest of init)
+        self.mode = mode
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.inf_batch_size = inf_batch_size if self.device == "cuda" else min(inf_batch_size, CPU_INF_BATCH)
+        self.use_flash = use_flash and self.device == "cuda"
+        self.missing_indicators = missing_indicators
+        self.faiss_index_factory = faiss_index_factory
+        # ...
         """
         Initializes the TabDPT Estimator
         Args:
@@ -107,30 +130,33 @@ class TabDPTEstimator(BaseEstimator):
         assert self.faiss_metric in ["l2", "ip"], 'faiss_metric must be "l2" or "ip"'
 
         self.normalizer = normalizer
-        match normalizer:
-            case "standard":
-                self.scaler = StandardScaler()
-            case "minmax":
-                self.scaler = MinMaxScaler(feature_range=(-1,1))
-            case "robust":
-                self.scaler = RobustScaler()
-            case "power":
-                self.scaler = PowerTransformer()
-            case "quantile-uniform":
-                self.scaler = QuantileTransformer(output_distribution="uniform")
-            case "quantile-normal":
-                self.scaler = QuantileTransformer(output_distribution="normal")
-            case "log1p":
-                self.scaler = Log1pScaler()
-            case None:
-                self.scaler = None
-            case _:
-                raise ValueError(
-                    'normalizer must be one of '
-                    '["standard", "minmax", "robust", "power", "quantile-uniform", "quantile-normal", "log1p", None]'
-                )
+        if normalizer == "standard":
+            self.scaler = StandardScaler()
+        elif normalizer == "minmax":
+            self.scaler = MinMaxScaler(feature_range=(-1,1))
+        elif normalizer == "robust":
+            self.scaler = RobustScaler()
+        elif normalizer == "power":
+            self.scaler = PowerTransformer()
+        elif normalizer == "quantile-uniform":
+            self.scaler = QuantileTransformer(output_distribution="uniform")
+        elif normalizer == "quantile-normal":
+            self.scaler = QuantileTransformer(output_distribution="normal")
+        elif normalizer == "log1p":
+            self.scaler = Log1pScaler()
+        elif normalizer is None:
+            self.scaler = None
+        else:
+            raise ValueError(
+                'normalizer must be one of '
+                '["standard", "minmax", "robust", "power", "quantile-uniform", "quantile-normal", "log1p", None]'
+            )
 
-    def fit(self, X: np.ndarray, y: np.ndarray):
+        self.X_train_orig = None
+        self.y_train_orig = None
+        self.metadata_orig = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray, metadata: Optional[List[Dict]] = None):
         assert isinstance(X, np.ndarray), "X must be a numpy array"
         assert isinstance(y, np.ndarray), "y must be a numpy array"
         assert X.shape[0] == y.shape[0], "X and y must have the same number of samples"
@@ -153,12 +179,19 @@ class TabDPTEstimator(BaseEstimator):
         if self.normalizer == 'quantile-uniform':
             X = 2*X - 1
 
-        self.faiss_knn = FAISS(X, metric=self.faiss_metric)
+        self.faiss_knn = FAISS(X, metric=self.faiss_metric, metadata=metadata,
+                               index_factory_str=getattr(self, 'faiss_index_factory', None))
         self.n_instances, self.n_features = X.shape
         
         self.X_train = X
         self.y_train = y
+        self.metadata = metadata if metadata is not None else [{} for _ in range(len(X))]
         
+        # Save original state for reset
+        self.X_train_orig = self.X_train.copy()
+        self.y_train_orig = self.y_train.copy()
+        self.metadata_orig = list(self.metadata)
+
         if self.n_features > self.max_features and self.feature_reduction == "pca":
             train_x = convert_to_torch_tensor(self.X_train).to(self.device).float()
             q = min(train_x.shape[0], self.max_features)
@@ -168,7 +201,7 @@ class TabDPTEstimator(BaseEstimator):
         if self.compile:
             self.model = torch.compile(self.model)
 
-    def _prepare_prediction(self, X: np.ndarray, class_perm: np.ndarray | None = None, seed: int | None = None):
+    def _prepare_prediction(self, X: np.ndarray, class_perm: Optional[np.ndarray] = None, seed: Optional[int] = None):
         check_is_fitted(self)
         
 
@@ -205,3 +238,158 @@ class TabDPTEstimator(BaseEstimator):
             train_y = inv_perm[train_y].to(torch.float)
 
         return train_x, train_y, test_x
+
+    def append_data(self, X: np.ndarray, y: np.ndarray, metadata: Optional[List[Dict]] = None):
+        """
+        Appends new data to the estimator's training set and vector database.
+        Use reset_data() to revert to the initial fitted state.
+        """
+        check_is_fitted(self)
+        assert isinstance(X, np.ndarray), "X must be a numpy array"
+        assert isinstance(y, np.ndarray), "y must be a numpy array"
+        assert X.shape[0] == y.shape[0], "X and y must have the same number of samples"
+
+        # Preprocess X using the fitted pipeline
+        if self.missing_indicators:
+            inds = np.isnan(X)
+            # Use the stored missing indicator columns
+            # Note: This assumes missing patterns are consistent or we just use the known cols
+            inds = inds[:, self.has_missing_indicator].astype(float)
+            X_processed = np.hstack((X, inds))
+        else:
+            X_processed = X
+
+        X_processed = self.imputer.transform(X_processed)
+        
+        if self.scaler:
+            X_processed = self.scaler.transform(X_processed)
+            
+        if self.normalizer == 'quantile-uniform':
+            X_processed = 2*X_processed - 1
+
+        # Drift Detection
+        if hasattr(self, 'scaler') and hasattr(self.scaler, 'mean_') and X_processed.shape[0] > 10:
+             # Very simple drift check: compare means
+             # Assuming standard scaler for simplicity or generic
+             # Just checking raw input stats vs scaler stats if available
+             new_mean = X_processed.mean(axis=0)
+             if hasattr(self.scaler, 'mean_'):
+                 # Check delta (heuristic threshold e.g., > 1.0 std dev shift)
+                 # This is a bit simplified, robust drift detection is complex.
+                 delta = np.abs(new_mean - self.scaler.mean_)
+                 if np.any(delta > 1.0): # 1.0 here assumes standardized, so 1 sigma
+                     logger.warning("Distribution drift detected in appended data. "
+                                    "Model performance may degrade. Consider refitting.")
+
+        # Update storage
+        self.X_train = np.vstack((self.X_train, X_processed))
+        self.y_train = np.concatenate((self.y_train, y))
+        
+        new_metadata = metadata if metadata is not None else [{} for _ in range(len(X))]
+        self.metadata.extend(new_metadata)
+        
+        # Update FAISS
+        self.faiss_knn.add(X_processed, new_metadata)
+        self.n_instances = self.X_train.shape[0]
+
+    def save_state(self, path: str):
+        """
+        Saves the estimator state including the FAISS index and metadata.
+        Does NOT save the backbone TabDPT model weights (assumed static/downloaded),
+        only the fitted data state.
+        """
+        check_is_fitted(self)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            # Save FAISS + Metadata
+            self.faiss_knn.save(os.path.join(path, "faiss"))
+            
+            # Save Estimator attributes (X_train, scaler, etc)
+            # We pickle everything else EXCEPT the heavy torch model and the FAISS object
+            state = self.__dict__.copy()
+            del state['faiss_knn']
+            del state['model'] 
+            # We also might want to remove X_train if it's huge?
+            # But restoring state requires it for .X_train access if user needs it.
+            # FAISS stores its own copy if we trained it, but for Flat index it might not?
+            # Actually FAISS python wrapper often references numpy array.
+            # For exact persistence, we pickle the attributes.
+            
+            with open(os.path.join(path, "estimator.pkl"), "wb") as f:
+                pickle.dump(state, f)
+                
+            logger.info(f"State saved to {path}")
+        except Exception as e:
+            logger.error(f"Failed to save state: {e}")
+            raise
+
+    def load_state(self, path: str):
+        """
+        Loads the estimator state.
+        """
+        try:
+             # Load attributes
+             with open(os.path.join(path, "estimator.pkl"), "rb") as f:
+                 state = pickle.load(f)
+             
+             self.__dict__.update(state)
+             
+             # Re-init Model (since we didn't save it)
+             # This assumes self.path is preserved in state
+             with safe_open(self.path, framework="pt", device=self.device) as f:
+                meta = f.metadata()
+                cfg_dict = json.loads(meta["cfg"])
+                cfg = OmegaConf.create(cfg_dict)
+                model_state = {k: f.get_tensor(k) for k in f.keys()}
+
+             cfg.env.device = self.device
+             # Check required args for load that might be missing if restored from old state?
+             # Should be fine if state matches code.
+             self.model = TabDPTModel.load(model_state=model_state, config=cfg, 
+                                           use_flash=self.use_flash, clip_sigma=4.0) # clip_sigma default
+             self.model.eval()
+             if self.compile:
+                 self.model = torch.compile(self.model)
+
+             # Load FAISS
+             self.faiss_knn = FAISS.load(os.path.join(path, "faiss"))
+             
+        except Exception as e:
+             logger.error(f"Failed to load state: {e}")
+             raise
+
+    def reset_data(self):
+        """
+        Resets the estimator's data to the state after the last fit() call.
+        """
+        check_is_fitted(self)
+        if self.X_train_orig is None:
+            return
+
+        self.X_train = self.X_train_orig.copy()
+        self.y_train = self.y_train_orig.copy()
+        self.metadata = list(self.metadata_orig)
+        self.faiss_knn.reset()
+        self.n_instances = self.X_train.shape[0]
+
+    def get_neighbors(self, X: np.ndarray, k: int, filter: Optional[Dict] = None):
+        """
+        Retrieves k-nearest neighbors for X, optionally filtered by metadata.
+        Returns indices relative to the current (potentially expanded) X_train.
+        """
+        check_is_fitted(self)
+        
+        # Preprocess Query X
+        if self.missing_indicators:
+            inds = np.isnan(X)[:, self.has_missing_indicator].astype(float)
+            X_processed = np.hstack((X, inds))
+        else:
+            X_processed = X
+            
+        X_processed = self.imputer.transform(X_processed)
+        if self.scaler:
+            X_processed = self.scaler.transform(X_processed)
+            if self.normalizer == 'quantile-uniform':
+                X_processed = 2*X_processed - 1
+
+        return self.faiss_knn.get_knn_indices(X_processed, k, filter=filter)
